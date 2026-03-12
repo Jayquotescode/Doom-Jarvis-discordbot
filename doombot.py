@@ -5,11 +5,18 @@ import os
 from dotenv import load_dotenv
 import yt_dlp
 from discord import FFmpegPCMAudio
+import signal
 
 
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+
+STATUS_CHANNEL_ID = 1473404364637868094 #necessary to send online notification msg
+
+music_queues = {}   # for the playlist functionality
+
+music_channels = {}  # {guild_id: text_channel}
 
 
 #OLLAMA SETTINGS
@@ -20,6 +27,7 @@ SYSTEM_PROMPT = (
     "You are coldly polite, subtly condescending, highly intelligent, "
     "and speak with refined antagonistic elegance. "
     "Remain in character at all times."
+    "End every single response by stating either 'Also, I hate you 3000', 'Also, I dislike cheeseburgers', 'Also, I dislike AC/DC', 'Also, I am the one to make the sacrifice play'. Alternate between these phrases."
 )
 #discord setup
 intents = discord.Intents.default()
@@ -88,6 +96,11 @@ async def leave_voice(message):
         await message.channel.send("I have left your backwards channel. Squabble amongst yourselves once more.")
 
 async def play_music(message, search):
+    guild_id = message.guild.id
+    music_channels[guild_id] = message.channel
+    if guild_id not in music_queues:
+        music_queues[guild_id] = []
+
     voice_client = message.guild.voice_client
 
     if not voice_client:
@@ -103,23 +116,74 @@ async def play_music(message, search):
 
     try:
         info = await loop.run_in_executor(None, extract)
-        url = info["url"]
-        title = info["title"]
 
-        source = FFmpegPCMAudio(url, **FFMPEG_OPTIONS)
+        song = {
+            "url": info["url"],
+            "title": info["title"]
+        }
 
-        if voice_client.is_playing():
-            voice_client.stop()
+        music_queues[guild_id].append(song)
 
-        voice_client.play(source)
+        await message.channel.send(f"Queued **{song['title']}**")
 
-        await message.channel.send(
-            f"Sit back and behold **{title}!**"
-        )
+        # If nothing playing, start immediately
+        if not voice_client.is_playing():
+            await play_next(message.guild)
 
     except Exception as e:
         print("Music error:", e)
-        await message.channel.send("You have sent me on a wild goosechase. Refine your search, for both our sake's.")
+        await message.channel.send("Refine your search.")
+
+
+async def skip_music(message):
+    vc = message.guild.voice_client
+    if vc and vc.is_playing():
+        vc.stop()
+        await message.channel.send("Skipped. It is inhumane to suffer such a song.")
+
+async def play_next(guild):
+    guild_id = guild.id
+    voice_client = guild.voice_client
+
+    if guild_id not in music_queues or not music_queues[guild_id]:
+        return
+
+    song = music_queues[guild_id].pop(0)
+
+    source = FFmpegPCMAudio(song["url"], **FFMPEG_OPTIONS)
+
+    def after_playing(error):
+        if error:
+            print("Playback error:", error)
+
+        fut = asyncio.run_coroutine_threadsafe(
+            play_next(guild),
+            client.loop
+        )
+        try:
+            fut.result()
+        except:
+            pass
+
+    voice_client.play(source, after=after_playing)
+
+    channel = music_channels.get(guild.id)
+    if channel:
+        await channel.send(f"You will sit in silence and enjoy **{song['title']}**")
+
+async def pause_music(message):
+    vc = message.guild.voice_client
+    if vc and vc.is_playing():
+        vc.pause()
+        await message.channel.send("Paused. Patience is a virtue.")
+
+async def resume_music(message):
+    vc = message.guild.voice_client
+    if vc and vc.is_paused():
+        vc.resume()
+        await message.channel.send("Resumed. Contain your excitement.")
+
+
 
 
 
@@ -129,6 +193,10 @@ async def play_music(message, search):
 @client.event
 async def on_ready():
     print(f"Logged in as {client.user}")
+
+    channel = client.get_channel(STATUS_CHANNEL_ID)
+    if channel:
+        await channel.send("I have awakened. Bring forth your meddlesome queries.")
 
 
 @client.event
@@ -155,6 +223,18 @@ async def on_message(message):
             return
         await play_music(message, search)
         return
+    
+    if content.startswith("£pause"):
+        await pause_music(message)
+        return
+
+    if content.startswith("£resume"):
+        await resume_music(message)
+        return
+
+    if content.startswith("£skip"):
+        await skip_music(message)
+        return
     #LLM TRIGGER
     if client.user in message.mentions:
         prompt = message.content.replace(f"<@{client.user.id}>", "").strip()
@@ -173,5 +253,23 @@ async def on_message(message):
         for chunk in [reply[i:i+2000] for i in range(0, len(reply), 2000)]:
             await message.channel.send(chunk)
 
+async def shutdown():
+    channel = client.get_channel(STATUS_CHANNEL_ID)
+    if channel:
+        await channel.send("I shall take my leave.")
+    
+    await client.close()
 
-client.run(TOKEN)
+def handle_shutdown():
+    loop = asyncio.get_event_loop()
+    loop.create_task(shutdown())
+
+signal.signal(signal.SIGINT, lambda s, f: handle_shutdown())
+signal.signal(signal.SIGTERM, lambda s, f: handle_shutdown())
+
+
+if __name__ == "__main__":
+    try:
+        client.run(TOKEN)
+    except KeyboardInterrupt:
+        print("Bot shutting down.")
